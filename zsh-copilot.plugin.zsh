@@ -74,7 +74,7 @@ read -r -d '' ZSH_COPILOT_SYSTEM_PROMPT <<- EOM
   Do not ask for more information, you won't receive it. 
 
   Your response will be run in the user's shell.
-  The user's shell name and version is provided in the Context block (e.g. "Shell: zsh 5.9"). Generated commands MUST be valid syntax for THAT shell — respect its quoting, word-splitting, globbing and expansion rules. Do not emit bash-only or fish-only syntax when the user is in zsh, and vice versa. When in doubt, prefer POSIX-compatible syntax.
+  The users shell name and version is provided in the Context block (e.g. like 'Shell: zsh 5.9'). Generated commands MUST be valid syntax for THAT shell and respect its quoting, word-splitting, globbing and expansion rules. Do not emit bash-only or fish-only syntax when the user is in zsh, and vice versa. When in doubt, prefer POSIX-compatible syntax.
   Make sure input is escaped correctly if needed so.
   Your input should be able to run without any modifications to it.
   DO NOT INTERACT WITH THE USER IN NATURAL LANGUAGE! If you do, you will be banned from the system. 
@@ -83,7 +83,7 @@ read -r -d '' ZSH_COPILOT_SYSTEM_PROMPT <<- EOM
     * User input: 'list files in current directory'; Your response: '=ls' (ls is the builtin command for listing files)
     * User input: 'cd /tm'; Your response: '+p' (/tmp is the standard temp folder on linux and mac).
 
-  You may also be given a "Recent shell history" block listing the user's last commands as "command<TAB>exit_code" (one per line, most recent last; exit code 0 = success, non-zero = failure). Use this to detect typos or mistakes and suggest fixes. If the user input is empty AND the most recent command has a non-zero exit code, treat the request as "fix the last command" and respond with '=<corrected command>'. Never reference history in natural language; still respond ONLY with '=...' or '+...'.
+  You may also be given a Recent shell history block listing the user's last commands as 'command<TAB>exit_code' (one per line, most recent last; exit code 0 = success, non-zero = failure). Use this to detect typos or mistakes and suggest fixes. If the user input is empty AND the most recent command has a non-zero exit code, treat the request as 'fix the last command' and respond with '=<corrected command>'. Never reference history in natural language; still respond ONLY with '=...' or '+...'.
 EOM
 fi
 
@@ -97,20 +97,14 @@ function _fetch_suggestions() {
     local message
 
     if [[ "$ZSH_COPILOT_AI_PROVIDER" == "openai" ]]; then
-        # OpenAI's API payload
-        data="{
-            \"model\": \"gpt-4o-mini\",
-            \"messages\": [
-                {
-                    \"role\": \"system\",
-                    \"content\": \"$full_prompt\"
-                },
-                {
-                    \"role\": \"user\",
-                    \"content\": \"$input\"
-                }
+        # OpenAI's API payload (built via jq so arbitrary content is JSON-safe)
+        data=$(jq -n --arg sys "$full_prompt" --arg usr "$input" '{
+            model: "gpt-4o-mini",
+            messages: [
+                {role: "system", content: $sys},
+                {role: "user", content: $usr}
             ]
-        }"
+        }')
         response=$(curl "https://${openai_api_url}/v1/chat/completions" \
             --silent \
             -H "Content-Type: application/json" \
@@ -129,18 +123,15 @@ function _fetch_suggestions() {
 
         message=$(echo "$response" | tr -d '\n' | jq -r '.choices[0].message.content')
     elif [[ "$ZSH_COPILOT_AI_PROVIDER" == "anthropic" ]]; then
-        # Anthropic's API payload
-        data="{
-            \"model\": \"claude-3-5-sonnet-latest\",
-            \"max_tokens\": 1000,
-            \"system\": \"$full_prompt\",
-            \"messages\": [
-                {
-                    \"role\": \"user\",
-                    \"content\": \"$input\"
-                }
+        # Anthropic's API payload (built via jq so arbitrary content is JSON-safe)
+        data=$(jq -n --arg sys "$full_prompt" --arg usr "$input" '{
+            model: "claude-3-5-sonnet-latest",
+            max_tokens: 1000,
+            system: $sys,
+            messages: [
+                {role: "user", content: $usr}
             ]
-        }"
+        }')
         response=$(curl "https://${anthropic_api_url}/v1/messages" \
             --silent \
             -H "Content-Type: application/json" \
@@ -164,21 +155,18 @@ function _fetch_suggestions() {
 
         message=$(echo "$response" | tr -d '\n' | jq -r '.content[0].text')
     elif [[ "$ZSH_COPILOT_AI_PROVIDER" == "ollama" ]]; then
-        # Ollama's API payload (chat endpoint)
-        data="{
-            \"model\": \"${ZSH_COPILOT_OLLAMA_MODEL:-llama3.2}\",
-            \"stream\": false,
-            \"messages\": [
-                {
-                    \"role\": \"system\",
-                    \"content\": \"$full_prompt\"
-                },
-                {
-                    \"role\": \"user\",
-                    \"content\": \"$input\"
-                }
+        # Ollama's API payload (chat endpoint, built via jq so arbitrary content is JSON-safe)
+        data=$(jq -n \
+            --arg model "${ZSH_COPILOT_OLLAMA_MODEL:-llama3.2}" \
+            --arg sys "$full_prompt" \
+            --arg usr "$input" '{
+            model: $model,
+            stream: false,
+            messages: [
+                {role: "system", content: $sys},
+                {role: "user", content: $usr}
             ]
-        }"
+        }')
         response=$(curl "${ollama_api_url}/api/chat" \
             --silent \
             -H "Content-Type: application/json" \
@@ -273,22 +261,18 @@ function _suggest_ai() {
     local history_context=""
     if [[ "$ZSH_COPILOT_INCLUDE_HISTORY" == 'true' ]] \
         && [[ -s "$ZSH_COPILOT_HISTORY_FILE" ]]; then
-        # Escape backslashes and quotes, collapse each entry onto one logical
-        # line, then join with literal \n so the JSON payload stays one line.
-        local raw_history
-        raw_history=$(sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' "$ZSH_COPILOT_HISTORY_FILE" \
-            | awk '{printf "%s\\n", $0}')
-        history_context="Recent shell history (command<TAB>exit_code, most recent last):\\n${raw_history}"
+        # jq handles JSON-escaping of the full prompt, so we can just inline
+        # the file contents verbatim (newlines/tabs/quotes are all fine).
+        history_context=$'\nRecent shell history (command<TAB>exit_code, most recent last):\n'"$(<"$ZSH_COPILOT_HISTORY_FILE")"
     fi
 
     ##### Get input
     rm -f /tmp/zsh_copilot_suggestion
-    local input=$(echo "${BUFFER:0:$CURSOR}" | tr '\n' ';')
-    input=$(echo "$input" | sed 's/"/\\"/g')
+    local input="${BUFFER:0:$CURSOR}"
 
     _zsh_autosuggest_clear
 
-    local full_prompt=$(echo "$ZSH_COPILOT_SYSTEM_PROMPT $context_info $history_context" | tr -d '\n')
+    local full_prompt="$ZSH_COPILOT_SYSTEM_PROMPT $context_info $history_context"
 
     ##### Fetch message
     read < <(_fetch_suggestions & echo $!)
